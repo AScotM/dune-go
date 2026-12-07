@@ -25,8 +25,8 @@ import (
 )
 
 const (
-	AppName    = "cgnet-anomaly"
-	AppVersion = "0.1.0"
+	AppName    = "dune-go"
+	AppVersion = "1.0.0"
 )
 
 type InterfaceCounters struct {
@@ -42,6 +42,7 @@ type InterfaceCounters struct {
 
 type InterfaceIdentity struct {
 	Name      string   `json:"name"`
+	Index     *int     `json:"ifindex,omitempty"`
 	OperState string   `json:"operstate"`
 	Carrier   *int     `json:"carrier,omitempty"`
 	MTU       *int     `json:"mtu,omitempty"`
@@ -60,15 +61,16 @@ type InterfaceSample struct {
 }
 
 type InterfaceRates struct {
-	RXBps    float64 `json:"rx_bps"`
-	TXBps    float64 `json:"tx_bps"`
-	RXPps    float64 `json:"rx_pps"`
-	TXPps    float64 `json:"tx_pps"`
-	RXErrsPs float64 `json:"rx_errs_ps"`
-	TXErrsPs float64 `json:"tx_errs_ps"`
-	RXDropPs float64 `json:"rx_drop_ps"`
-	TXDropPs float64 `json:"tx_drop_ps"`
-	Elapsed  float64 `json:"elapsed"`
+	RXBps        float64 `json:"rx_bps"`
+	TXBps        float64 `json:"tx_bps"`
+	RXPps        float64 `json:"rx_pps"`
+	TXPps        float64 `json:"tx_pps"`
+	RXErrsPs     float64 `json:"rx_errs_ps"`
+	TXErrsPs     float64 `json:"tx_errs_ps"`
+	RXDropPs     float64 `json:"rx_drop_ps"`
+	TXDropPs     float64 `json:"tx_drop_ps"`
+	Elapsed      float64 `json:"elapsed"`
+	CounterReset bool    `json:"counter_reset"`
 }
 
 type RollingStats struct {
@@ -178,7 +180,7 @@ type AnomalyEvent struct {
 	BaselineMean float64  `json:"baseline_mean"`
 	BaselineStdv float64  `json:"baseline_stdev"`
 	ZScore       float64  `json:"zscore"`
-	Ratio        float64  `json:"ratio"`
+	Ratio        *float64 `json:"ratio"`
 	Tags         []string `json:"tags"`
 }
 
@@ -191,6 +193,8 @@ type InterfaceState struct {
 	RecentRates     []map[string]float64 `json:"recent_rates"`
 	LastStateChange *float64             `json:"last_state_change,omitempty"`
 	FlapCount       int                  `json:"flap_count"`
+	FlapTimes       []float64            `json:"-"`
+	BaselineHistory []InterfaceRates     `json:"-"`
 }
 
 type ThresholdPolicy struct {
@@ -217,6 +221,7 @@ type MonitorConfig struct {
 	ExcludeLoopback bool            `json:"exclude_loopback"`
 	EventHistory    int             `json:"event_history"`
 	RateHistory     int             `json:"rate_history"`
+	BaselineWindow  int             `json:"baseline_window"`
 	Policy          ThresholdPolicy `json:"policy"`
 }
 
@@ -247,6 +252,7 @@ func defaultConfig() MonitorConfig {
 		ExcludeLoopback: false,
 		EventHistory:    1024,
 		RateHistory:     256,
+		BaselineWindow:  256,
 		Policy:          defaultPolicy(),
 	}
 }
@@ -312,8 +318,12 @@ func (r *LinuxNetReader) ParseProcNetDev() (map[string]InterfaceCounters, error)
 		if len(fields) < 16 {
 			continue
 		}
+		valid := true
 		parse := func(s string) uint64 {
-			v, _ := strconv.ParseUint(s, 10, 64)
+			v, err := strconv.ParseUint(s, 10, 64)
+			if err != nil {
+				valid = false
+			}
 			return v
 		}
 		result[iface] = InterfaceCounters{
@@ -325,6 +335,9 @@ func (r *LinuxNetReader) ParseProcNetDev() (map[string]InterfaceCounters, error)
 			TXPackets: parse(fields[9]),
 			TXErrs:    parse(fields[10]),
 			TXDrop:    parse(fields[11]),
+		}
+		if !valid {
+			delete(result, iface)
 		}
 	}
 	return result, scanner.Err()
@@ -389,6 +402,7 @@ func (r *LinuxNetReader) GetIdentity(iface string, ipv6Map map[string][]string) 
 	}
 	return InterfaceIdentity{
 		Name:      iface,
+		Index:     readInt(filepath.Join(base, "ifindex")),
 		OperState: operState,
 		Carrier:   readInt(filepath.Join(base, "carrier")),
 		MTU:       readInt(filepath.Join(base, "mtu")),
@@ -404,9 +418,9 @@ func wallNow() float64 {
 	return float64(time.Now().UnixNano()) / 1e9
 }
 
-func monoNow() float64 {
-	return float64(time.Now().UnixNano()) / 1e9
-}
+var monotonicOrigin = time.Now()
+
+func monoNow() float64 { return time.Since(monotonicOrigin).Seconds() }
 
 func (r *LinuxNetReader) Collect(selected []string) (map[string]InterfaceSample, error) {
 	nowWall := wallNow()
@@ -433,7 +447,7 @@ func (r *LinuxNetReader) Collect(selected []string) (map[string]InterfaceSample,
 	for _, iface := range names {
 		counter, ok := counters[iface]
 		if !ok {
-			counter = InterfaceCounters{}
+			continue
 		}
 		result[iface] = InterfaceSample{
 			TimestampWall: nowWall,
@@ -460,6 +474,10 @@ func calculateRates(prev *InterfaceSample, curr InterfaceSample) InterfaceRates 
 	if elapsed <= 0 {
 		return InterfaceRates{}
 	}
+	a, b := prev.Counters, curr.Counters
+	if a.RXBytes > b.RXBytes || a.TXBytes > b.TXBytes || a.RXPackets > b.RXPackets || a.TXPackets > b.TXPackets || a.RXErrs > b.RXErrs || a.TXErrs > b.TXErrs || a.RXDrop > b.RXDrop || a.TXDrop > b.TXDrop || (prev.Identity.Index != nil && curr.Identity.Index != nil && *prev.Identity.Index != *curr.Identity.Index) {
+		return InterfaceRates{Elapsed: elapsed, CounterReset: true}
+	}
 	return InterfaceRates{
 		RXBps:    float64(safeDelta(prev.Counters.RXBytes, curr.Counters.RXBytes)) / elapsed,
 		TXBps:    float64(safeDelta(prev.Counters.TXBytes, curr.Counters.TXBytes)) / elapsed,
@@ -477,12 +495,15 @@ type AnomalyEngine struct {
 	policy         ThresholdPolicy
 	eventID        uint64
 	lastEventTimes map[string]float64
+	lastSeverity   map[string]string
+	detected       bool
 }
 
 func newAnomalyEngine(policy ThresholdPolicy) *AnomalyEngine {
 	return &AnomalyEngine{
 		policy:         policy,
 		lastEventTimes: map[string]float64{},
+		lastSeverity:   map[string]string{},
 	}
 }
 
@@ -495,13 +516,19 @@ func (e *AnomalyEngine) maybeEmit(
 	tsWall, tsMono, value, mean, stdev, zscore, ratio float64,
 	tags []string,
 ) *AnomalyEvent {
+	e.detected = true
 	key := iface + "|" + category + "|" + metric
 	if last, ok := e.lastEventTimes[key]; ok {
-		if tsMono-last < e.policy.CooldownSeconds {
+		if tsMono-last < e.policy.CooldownSeconds && !(severity == "critical" && e.lastSeverity[key] != "critical") {
 			return nil
 		}
 	}
 	e.lastEventTimes[key] = tsMono
+	e.lastSeverity[key] = severity
+	var ratioPtr *float64
+	if !math.IsInf(ratio, 0) && !math.IsNaN(ratio) {
+		ratioPtr = &ratio
+	}
 	return &AnomalyEvent{
 		EventID:      e.nextEventID(),
 		TSWall:       tsWall,
@@ -515,7 +542,7 @@ func (e *AnomalyEngine) maybeEmit(
 		BaselineMean: mean,
 		BaselineStdv: stdev,
 		ZScore:       zscore,
-		Ratio:        ratio,
+		Ratio:        ratioPtr,
 		Tags:         append([]string(nil), tags...),
 	}
 }
@@ -597,6 +624,7 @@ func (e *AnomalyEngine) classifyFlap(iface string, current InterfaceSample, flap
 }
 
 func (e *AnomalyEngine) evaluate(iface string, current InterfaceSample, rates InterfaceRates, state *InterfaceState) []AnomalyEvent {
+	e.detected = false
 	var events []AnomalyEvent
 	bs := state.Baseline.Snapshots()
 
@@ -649,6 +677,7 @@ type MonitorState struct {
 	Engine       *AnomalyEngine
 	Interfaces   map[string]*InterfaceState
 	GlobalEvents []AnomalyEvent
+	TotalEvents  uint64
 	Cycles       int64
 	LastTickWall *float64
 	LastTickMono *float64
@@ -770,22 +799,28 @@ func (m *MonitorState) Update() error {
 		rates := calculateRates(prev, sample)
 		state.LatestRates = &rates
 
+		cutoff := sample.TimestampMono - m.Config.Policy.FlapWindowSeconds
+		for len(state.FlapTimes) > 0 && state.FlapTimes[0] < cutoff {
+			state.FlapTimes = state.FlapTimes[1:]
+		}
 		if prev != nil && prev.Identity.OperState != sample.Identity.OperState {
 			now := sample.TimestampMono
-			if state.LastStateChange != nil {
-				if now-*state.LastStateChange <= m.Config.Policy.FlapWindowSeconds {
-					state.FlapCount++
-				} else {
-					state.FlapCount = 1
-				}
-			} else {
-				state.FlapCount = 1
+			state.FlapTimes = append(state.FlapTimes, now)
+			state.LastStateChange = &now
+		}
+		state.FlapCount = len(state.FlapTimes)
+		if rates.CounterReset {
+			state.Baseline = InterfaceBaseline{}
+			state.BaselineHistory = nil
+			ev := m.Engine.maybeEmit(iface, "counter_reset", "counters", "warning", "counter discontinuity on "+iface, sample.TimestampWall, sample.TimestampMono, 0, 0, 0, 0, 1, nil)
+			if ev != nil {
+				state.Events = trimEvents(append(state.Events, *ev), m.Config.EventHistory)
+				m.GlobalEvents = trimEvents(append(m.GlobalEvents, *ev), m.Config.EventHistory)
+				m.TotalEvents++
 			}
-			tmp := now
-			state.LastStateChange = &tmp
 		}
 
-		if rates.Elapsed > 0 {
+		if rates.Elapsed > 0 && !rates.CounterReset {
 			state.RecentRates = append(state.RecentRates, map[string]float64{
 				"ts_wall":    sample.TimestampWall,
 				"rx_bps":     rates.RXBps,
@@ -801,19 +836,37 @@ func (m *MonitorState) Update() error {
 
 			events := m.Engine.evaluate(iface, sample, rates, state)
 			if len(events) > 0 {
+				m.TotalEvents += uint64(len(events))
 				state.Events = append(state.Events, events...)
 				state.Events = trimEvents(state.Events, m.Config.EventHistory)
 				m.GlobalEvents = append(m.GlobalEvents, events...)
 				m.GlobalEvents = trimEvents(m.GlobalEvents, m.Config.EventHistory)
 			}
 
-			state.Baseline.Push(rates)
+			if !m.Engine.detected {
+				state.BaselineHistory = append(state.BaselineHistory, rates)
+				if len(state.BaselineHistory) > m.Config.BaselineWindow {
+					state.BaselineHistory = state.BaselineHistory[1:]
+					state.Baseline = InterfaceBaseline{}
+					for _, v := range state.BaselineHistory {
+						state.Baseline.Push(v)
+					}
+				} else {
+					state.Baseline.Push(rates)
+				}
+			}
 		}
 	}
 
 	for iface := range m.Interfaces {
 		if _, ok := samples[iface]; !ok {
 			delete(m.Interfaces, iface)
+			for k := range m.Engine.lastEventTimes {
+				if strings.HasPrefix(k, iface+"|") {
+					delete(m.Engine.lastEventTimes, k)
+					delete(m.Engine.lastSeverity, k)
+				}
+			}
 		}
 	}
 
@@ -883,7 +936,7 @@ func (m *MonitorState) Snapshot() map[string]any {
 		"uptime":         monoNow() - m.StartedMono,
 		"cycles":         atomic.LoadInt64(&m.Cycles),
 		"interfaces":     ifaces,
-		"events_total":   len(m.GlobalEvents),
+		"events_total":   m.TotalEvents,
 		"last_tick_wall": m.LastTickWall,
 	}
 }
@@ -1004,6 +1057,11 @@ func firstNonEmpty(values []string) string {
 }
 
 func (api *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET")
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
 	switch {
 	case r.URL.Path == "/":
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -1011,6 +1069,7 @@ func (api *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"version": AppVersion,
 			"endpoints": []string{
 				"/health",
+				"/prometheus",
 				"/v1/status",
 				"/v1/interfaces",
 				"/v1/interfaces/{iface}",
@@ -1019,10 +1078,27 @@ func (api *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	case r.URL.Path == "/health":
-		writeJSON(w, http.StatusOK, map[string]any{
-			"status": "ok",
-			"time":   wallNow(),
-		})
+		api.state.mu.RLock()
+		last := api.state.LastTickMono
+		healthy := last != nil && monoNow()-*last < math.Max(5, 3*api.cfg.Interval)
+		api.state.mu.RUnlock()
+		code := http.StatusOK
+		status := "ok"
+		if !healthy {
+			code = http.StatusServiceUnavailable
+			status = "stale"
+		}
+		writeJSON(w, code, map[string]any{"status": status, "time": wallNow()})
+	case r.URL.Path == "/prometheus":
+		api.state.mu.RLock()
+		defer api.state.mu.RUnlock()
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		fmt.Fprintf(w, "dune_events_total %d\n", api.state.TotalEvents)
+		for name, st := range api.state.Interfaces {
+			if st.LatestRates != nil {
+				fmt.Fprintf(w, "dune_rx_bytes_per_second{interface=%q} %g\ndune_tx_bytes_per_second{interface=%q} %g\n", name, st.LatestRates.RXBps, name, st.LatestRates.TXBps)
+			}
+		}
 	case r.URL.Path == "/v1/status":
 		writeJSON(w, http.StatusOK, api.state.Snapshot())
 	case r.URL.Path == "/v1/interfaces":
@@ -1089,15 +1165,34 @@ func humanPps(value float64) string {
 
 type ConsoleRenderer struct{}
 
+func terminalOutput() bool {
+	st, err := os.Stdout.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0 && os.Getenv("TERM") != "dumb"
+}
+func paint(s, c string) string {
+	if !terminalOutput() || os.Getenv("NO_COLOR") != "" {
+		return s
+	}
+	return "\x1b[38;2;" + c + "m" + s + "\x1b[0m"
+}
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 32 || (r >= 127 && r <= 159) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func (ConsoleRenderer) Render(state *MonitorState) string {
 	state.mu.RLock()
 	defer state.mu.RUnlock()
 
 	var b strings.Builder
 	ts := time.Now().Format("2006-01-02 15:04:05")
-	fmt.Fprintf(&b, "%s %s  time=%s  cycles=%d\n", AppName, AppVersion, ts, atomic.LoadInt64(&state.Cycles))
+	fmt.Fprintf(&b, "%s  %s  time=%s  cycles=%d\n", paint("D U N E / GO", "219;196;156"), AppVersion, ts, atomic.LoadInt64(&state.Cycles))
 	fmt.Fprintf(&b, "%-12s %-12s %14s %14s %12s %12s %8s\n", "IFACE", "STATE", "RX", "TX", "RX PPS", "TX PPS", "EVENTS")
-	b.WriteString(strings.Repeat("-", 92))
+	b.WriteString(paint(strings.Repeat("-", 92), "120;135;155"))
 	b.WriteByte('\n')
 
 	names := make([]string, 0, len(state.Interfaces))
@@ -1112,8 +1207,8 @@ func (ConsoleRenderer) Render(state *MonitorState) string {
 			continue
 		}
 		fmt.Fprintf(&b, "%-12s %-12s %14s %14s %12s %12s %8d\n",
-			iface,
-			item.Latest.Identity.OperState,
+			clean(iface),
+			clean(item.Latest.Identity.OperState),
 			humanBps(item.LatestRates.RXBps),
 			humanBps(item.LatestRates.TXBps),
 			humanPps(item.LatestRates.RXPps),
@@ -1131,15 +1226,25 @@ func (ConsoleRenderer) Render(state *MonitorState) string {
 		b.WriteString("recent anomalies:\n")
 		for _, ev := range recent {
 			tm := time.Unix(0, int64(ev.TSWall*1e9)).Format("15:04:05")
-			fmt.Fprintf(&b, "%s %-8s %-12s %-12s %s value=%.4f ratio=%.3f z=%.3f\n",
-				tm, strings.ToUpper(ev.Severity), ev.Iface, ev.Metric, ev.Message, ev.Value, ev.Ratio, ev.ZScore)
+			fmt.Fprintf(&b, "%s %-8s %-12s %-12s %s value=%.4f ratio=%s z=%.3f\n",
+				tm, strings.ToUpper(ev.Severity), clean(ev.Iface), clean(ev.Metric), clean(ev.Message), ev.Value, formatRatio(ev.Ratio), ev.ZScore)
 		}
 	}
 
 	return b.String()
 }
 
+func formatRatio(v *float64) string {
+	if v == nil {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.3f", *v)
+}
+
 func clearScreen() {
+	if !terminalOutput() {
+		return
+	}
 	fmt.Print("\033[2J\033[H")
 }
 
@@ -1194,13 +1299,13 @@ func mergeCLIConfig(base MonitorConfig, include string, excludeLoopback bool, in
 }
 
 func validateConfig(cfg MonitorConfig) error {
-	if cfg.Interval <= 0 {
+	if math.IsNaN(cfg.Interval) || math.IsInf(cfg.Interval, 0) || cfg.Interval < 0.05 || cfg.Interval > 3600 {
 		return errors.New("interval must be > 0")
 	}
-	if cfg.EventHistory <= 0 {
+	if cfg.EventHistory <= 0 || cfg.EventHistory > 10000 {
 		return errors.New("event_history must be > 0")
 	}
-	if cfg.RateHistory <= 0 {
+	if cfg.RateHistory <= 0 || cfg.RateHistory > 10000 || cfg.BaselineWindow < 6 || cfg.BaselineWindow > 10000 {
 		return errors.New("rate_history must be > 0")
 	}
 	return nil
@@ -1242,7 +1347,23 @@ func main() {
 	if err != nil {
 		log.Fatalf("configuration error: %v", err)
 	}
-	cfg = mergeCLIConfig(cfg, *include, *excludeLoopback, *interval, *eventHistory, *rateHistory)
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "include":
+			cfg.Include = splitCSV(*include)
+		case "exclude-loopback":
+			cfg.ExcludeLoopback = *excludeLoopback
+		case "interval":
+			cfg.Interval = *interval
+		case "event-history":
+			cfg.EventHistory = *eventHistory
+		case "rate-history":
+			cfg.RateHistory = *rateHistory
+		}
+	})
+	if math.IsNaN(*consoleInterval) || math.IsInf(*consoleInterval, 0) || *consoleInterval < 0.05 || *consoleInterval > 3600 || *port < 1 || *port > 65535 {
+		log.Fatal("invalid console interval or port")
+	}
 
 	if err := validateConfig(cfg); err != nil {
 		log.Fatalf("configuration error: %v", err)
@@ -1255,8 +1376,9 @@ func main() {
 	api := &API{state: state, cfg: cfg}
 
 	server := &http.Server{
-		Addr:    fmt.Sprintf("%s:%d", *host, *port),
-		Handler: api,
+		Addr:              net.JoinHostPort(*host, strconv.Itoa(*port)),
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384,
+		Handler: boundedAPI(api),
 	}
 
 	errCh := make(chan error, 1)
@@ -1288,4 +1410,16 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = server.Shutdown(ctx)
+}
+func boundedAPI(next http.Handler) http.Handler {
+	sem := make(chan struct{}, 32)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+			next.ServeHTTP(w, r)
+		default:
+			writeJSON(w, 503, map[string]string{"error": "busy"})
+		}
+	})
 }
